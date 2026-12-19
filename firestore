@@ -1,0 +1,96 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+
+    function isEventMember(eventId) {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/events/$(eventId)/members/$(request.auth.uid));
+    }
+
+    function isOrganiser(eventId) {
+      return signedIn() &&
+        get(/databases/$(database)/documents/events/$(eventId)).data.organiserUid == request.auth.uid;
+    }
+
+    function isRevealed(eventId) {
+      let ev = get(/databases/$(database)/documents/events/$(eventId)).data;
+      return ev.revealed == true || request.time >= ev.revealAt;
+    }
+
+    // ── Users ──
+    // Each user can only read/write their own profile and library.
+    match /users/{uid} {
+      allow read, write: if signedIn() && request.auth.uid == uid;
+
+      match /library/{wishId} {
+        allow read, write: if signedIn() && request.auth.uid == uid;
+      }
+    }
+
+    // ── Events ──
+    match /events/{eventId} {
+      allow read: if isEventMember(eventId);
+      allow create: if signedIn() && request.resource.data.organiserUid == request.auth.uid;
+      allow update: if isOrganiser(eventId);
+      allow delete: if isOrganiser(eventId);
+
+      // ── Members ──
+      match /members/{uid} {
+        // Members can read if they are (or will be) a member.
+        // getAfter allows the joiner to read during their own create.
+        allow read: if signedIn() && (
+          isEventMember(eventId) ||
+          (request.auth.uid == uid &&
+           existsAfter(/databases/$(database)/documents/events/$(eventId)/members/$(request.auth.uid)))
+        );
+
+        // Join: you can create your own member doc if:
+        //   a) you're the organiser (event created in same batch, so use getAfter), OR
+        //   b) you provide the correct join code (event already exists, so use get)
+        allow create: if signedIn()
+          && request.auth.uid == uid
+          && (
+            // Organiser creating themselves during event creation (batch)
+            getAfter(/databases/$(database)/documents/events/$(eventId)).data.organiserUid == request.auth.uid
+            // Or anyone who provides the correct join code
+            || request.resource.data.code == get(/databases/$(database)/documents/events/$(eventId)).data.code
+          );
+
+        allow update: if signedIn() && request.auth.uid == uid;
+        allow delete: if isOrganiser(eventId) || (signedIn() && request.auth.uid == uid);
+
+        // ── Items ──
+        match /items/{itemId} {
+          allow read: if isEventMember(eventId);
+          allow write: if isEventMember(eventId) && request.auth.uid == uid;
+        }
+
+        // ── Claims ──
+        // Hidden from the item owner until revealed.
+        match /claims/{itemId} {
+          allow read: if isEventMember(eventId) && (uid != request.auth.uid || isRevealed(eventId));
+          // Create only (no update) prevents double-claiming.
+          allow create: if isEventMember(eventId)
+            && uid != request.auth.uid
+            && request.resource.data.claimerUid == request.auth.uid;
+          allow delete: if isEventMember(eventId)
+            && (resource.data.claimerUid == request.auth.uid || isOrganiser(eventId));
+        }
+      }
+    }
+
+    // ── Join Codes ──
+    // Readable by any signed-in user (single doc get, not list).
+    // Writable only by the organiser of the referenced event.
+    match /joinCodes/{code} {
+      allow get: if signedIn();
+      // getAfter used because event may be created in the same batch
+      allow create: if signedIn() &&
+        getAfter(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.organiserUid == request.auth.uid;
+      allow update, delete: if signedIn() &&
+        isOrganiser(resource.data.eventId);
+    }
+  }
+}
